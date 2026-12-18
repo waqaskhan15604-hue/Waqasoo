@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cross-Exchange Arbitrage Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#121a2e;--line:#25314d;--muted:#94a3b8;--text:#edf2ff;--green:#20c997;--red:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui, sans-serif}
+main{max-width:1400px;margin:auto;padding:24px}header{display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:24px;margin:0}p{color:var(--muted);margin:5px 0 0}.pill{border:1px solid var(--line);border-radius:99px;padding:6px 10px;color:var(--green)}
+.controls,.stats,.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+.controls{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0}
+label{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:12px}
+input,select,button{background:#0b1224;border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 11px;font:inherit}
+button{cursor:pointer;background:#1d4ed8;border:0;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.stat small{color:var(--muted)}.stat strong{display:block;font-size:22px;margin-top:4px}
+.panel{overflow:auto}table{width:100%;border-collapse:collapse;min-width:850px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-weight:500}
+.good{color:var(--green);font-weight:700}.bad{color:var(--red)}.muted{color:var(--muted)}
+.notice{margin:16px 0;padding:12px;border:1px solid #66521e;background:#2a2413;border-radius:10px;color:#f6d98b}
+#status{color:var(--muted);font-size:12px}
+@media(max-width:700px){main{padding:14px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:20px}}
+</style>
+</head>
+<body><main>
+<header><div><h1>Cross-Exchange Arbitrage Scanner</h1><p>Binance · MEXC · WEEX · Bitget</p></div><span class="pill">READ-ONLY · MANUAL TRADING</span></header>
+<div class="notice">Starter build: opportunities use public ticker prices. Network status, order-book execution, trading fees and withdrawal fees are not yet verified. Do not trade based on this screen alone.</div>
+<section class="controls">
+<label>Minimum spread (%)<input id="spread" type="number" min="0" step="0.1" value="1"></label>
+<label>Minimum 24h quote volume (USDT)<input id="volume" type="number" min="0" step="1000" value="50000"></label>
+<label>Capital (USDT)<input id="capital" type="number" min="1" step="1" value="100"></label>
+<label>Refresh interval<select id="refresh"><option value="3000" selected>3 seconds</option><option value="5000">5 seconds</option><option value="10000">10 seconds</option><option value="30000">30 seconds</option></select></label>
+<button id="scan">Refresh now</button>
+</section>
+<section class="stats">
+<div class="stat"><small>Qualified spreads</small><strong id="count">—</strong></div>
+<div class="stat"><small>Best gross spread</small><strong id="best">—</strong></div>
+<div class="stat"><small>Capital assumption</small><strong id="capitalStat">$100</strong></div>
+<div class="stat"><small>Exchange APIs online</small><strong id="online">—</strong></div>
+</section>
+<div class="panel"><div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:8px"><strong>Live cross-exchange opportunities</strong><span id="status">Waiting for first scan…</span></div>
+<table><thead><tr><th>Pair</th><th>Buy exchange</th><th>Buy ask</th><th>Sell exchange</th><th>Sell bid</th><th>Gross spread</th><th>Est. gross P/L</th><th>24h volume (min)</th></tr></thead><tbody id="rows"><tr><td colspan="8" class="muted">Loading market data…</td></tr></tbody></table></div>
+<p class="muted" style="margin-top:14px">Prices and volumes are indicative public ticker data. P/L excludes fees, slippage, network costs and transfer delays. No orders are placed.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let timer;
+const fmt = (n,d=6) => Number(n).toLocaleString(undefined,{maximumFractionDigits:d});
+function quoteVolume(x){return Number(x.baseVolume)||0}
+function buildRows(data){
+ const byPair = new Map();
+ for(const [exchange,items] of Object.entries(data.exchanges||{})){
+  for(const x of items||[]){
+   if(!x.symbol || !x.symbol.endsWith("USDT") || !(x.ask>0) || !(x.bid>0)) continue;
+   const v=quoteVolume(x); if(v<Number($("volume").value)) continue;
+   const arr=byPair.get(x.symbol)||[];arr.push({...x,exchange,volume:v});byPair.set(x.symbol,arr);
+  }
+ }
+ const out=[];
+ for(const [symbol,items] of byPair){
+  if(items.length<2)continue;
+  for(const buy of items)for(const sell of items){
+   if(buy.exchange===sell.exchange || !(sell.bid>buy.ask))continue;
+   const spread=(sell.bid-buy.ask)/buy.ask*100;
+   if(spread<Number($("spread").value))continue;
+   const minVol=Math.min(buy.volume,sell.volume);
+   const capital=Number($("capital").value)||100;
+   out.push({symbol,buy,sell,spread,pnl:capital*spread/100,minVol});
+  }
+ }
+ return out.sort((a,b)=>b.spread-a.spread);
+}
+async function scan(){
+ $("status").textContent="Updating…";
+ try{
+  const r=await fetch("/api/markets",{cache:"no-store"});if(!r.ok)throw new Error("API request failed: "+r.status);
+  const data=await r.json();const rows=buildRows(data);
+  $("rows").innerHTML=rows.length?rows.slice(0,500).map(x=>`<tr><td><b>${x.symbol}</b></td><td>${x.buy.exchange}</td><td>${fmt(x.buy.ask)}</td><td>${x.sell.exchange}</td><td>${fmt(x.sell.bid)}</td><td class="good">${x.spread.toFixed(2)}%</td><td>${fmt(x.pnl,2)} USDT</td><td>${fmt(x.minVol,0)} USDT</td></tr>`).join(""):`<tr><td colspan="8" class="muted">No opportunities match the current filters.</td></tr>`;
+  $("count").textContent=rows.length;$("best").textContent=rows.length?rows[0].spread.toFixed(2)+"%":"—";
+  $("capitalStat").textContent="$"+fmt(Number($("capital").value)||100,2);
+  $("online").textContent=Object.values(data.exchanges||{}).filter(x=>x?.length).length+"/4";
+  const failed=Object.entries(data.errors||{}).map(([k,v])=>k+": "+v);
+  $("status").textContent="Updated "+new Date(data.updatedAt).toLocaleTimeString()+(failed.length?" · API issues: "+failed.join(" | "):"");
+ }catch(e){$("status").textContent=e.message;$("rows").innerHTML=`<tr><td colspan="8" class="bad">${e.message}</td></tr>`}
+}
+function restart(){clearInterval(timer);timer=setInterval(scan,Number($("refresh").value));}
+$("scan").addEventListener("click",scan);
+["spread","volume","capital"].forEach(id=>$(id).addEventListener("change",scan));
+$("refresh").addEventListener("change",restart);
+scan();restart();
+</script></body></html>
